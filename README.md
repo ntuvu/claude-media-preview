@@ -7,6 +7,8 @@ Mod cho Claude Code CLI: hiển thị **ảnh, video và audio ngay trong transc
 - **Audio** (mp3, wav, m4a, flac, ogg, …): hiện waveform + thời lượng, nút **▶ Phát** / **■ Dừng**.
 - Video và audio có **thanh tiến độ** chạy theo thời gian phát (`━━━━●────  0:12 / 3:04`).
 
+- **Ảnh paste / kéo thả vào ô chat**: thay vì chỉ thấy `[Image #N]`, thumbnail hiện ngay ở dải phía trên ô chat khi còn đang soạn, và dưới tin nhắn sau khi gửi.
+
 Preview xuất hiện dưới: câu trả lời của Claude có nhắc tới file, prompt của bạn có path (gõ hoặc kéo thả), và tool call đọc/ghi/tạo file media (Read, Write, Bash…).
 
 ## Cài đặt
@@ -27,12 +29,9 @@ claude plugin install media-preview --marketplace ntuvu/claude-media-preview
 
 Trong app desktop (nơi `/plugin` không chạy): bấm + cạnh ô prompt → Plugins → Add marketplace với `ntuvu/claude-media-preview` → Add plugin.
 
-## Lệnh
+## Dừng phát
 
-- `/media <path>`: xem một file
-- `/media play <path>`: xem và phát luôn
-- `/media stop`: dừng phát
-- `/media off` / `/media on`: tắt / bật preview
+Bấm lại nút **■ Dừng** dưới preview đang phát.
 
 ## Yêu cầu
 

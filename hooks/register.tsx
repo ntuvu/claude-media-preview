@@ -1,5 +1,5 @@
 import type { Elements as EngineElements, EngineInterface, Register, RenderElement } from 'claude-code'
-import type { Progress } from '../types'
+import type { DraftImage, Progress } from '../types'
 
 // media-preview: vẽ ảnh, video, audio ngay trong transcript của Claude Code
 // thay vì chỉ để lại file path. Ảnh vẽ bằng element `Image` (giao thức đồ hoạ
@@ -9,7 +9,10 @@ import type { Progress } from '../types'
 
 type $T = EngineInterface
 type Io = {
-  fs: Pick<$T['fs'], 'stat' | 'exists'>
+  fs: Pick<$T['fs'], 'stat' | 'exists'> & { write: (path: string, data: { base64: string }) => Promise<void> }
+  messages: (last: number) => Promise<{ role: string; content: { type: string; [k: string]: unknown }[] }[]>
+  setPasted: (v: Record<string, string>) => Promise<unknown>
+  setDraft: (v: DraftImage[]) => Promise<unknown>
   process: Pick<$T['process'], 'run' | 'spawn'>
   clock: Pick<$T['clock'], 'after' | 'every' | 'sleep'>
   ui: Pick<$T['ui'], 'status' | 'toast' | 'blit'> & { invalidate: () => void; progress: (v: Progress | null) => void }
@@ -45,6 +48,10 @@ type Player = {
 // Một giá trị trong $.state: row đang phát đọc nó lúc vẽ nên mỗi lần set chỉ
 // vẽ lại đúng row đó (thanh tiến độ chạy).
 const PROGRESS = { plugin: 'media-preview', key: 'progress' } as const
+// Ảnh paste / kéo thả vào prompt: số N của nhãn `[Image #N]` → file đã lưu.
+const PASTED = { plugin: 'media-preview', key: 'pasted' } as const
+// Ảnh đang nằm trong ô chat (chưa gửi), vẽ ở dải phía trên prompt.
+const DRAFT = { plugin: 'media-preview', key: 'draft' } as const
 
 const IMAGE = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'heif', 'avif', 'svg', 'ico'])
 const ANIM = new Set(['gif'])
@@ -64,7 +71,6 @@ const MAX_PLAY_SECONDS = 300
 let home = ''
 let cwd = ''
 let cacheDir = ''
-let enabled = true
 let player: Player | undefined
 
 const infos = new Map<string, Info>()
@@ -143,7 +149,7 @@ function resolvePath(p: string): Promise<string | undefined> {
 }
 
 async function findMedia(text: string): Promise<string[]> {
-  if (!enabled || !text) return []
+  if (!text) return []
   const list = candidates(text).slice(0, 12)
   const found = await Promise.all(list.map(p => resolvePath(p)))
   const uniq: string[] = []
@@ -443,11 +449,237 @@ function play(path: string, requestId: string, key: string) {
   })
 }
 
+// ---------------------------------------------------------------- ảnh paste
+
+// Ảnh paste / kéo thả chỉ hiện là `[Image #N]`; bytes nằm trong transcript dưới
+// dạng image block. Lấy ra, lưu thành file trong cache, nhớ N → file.
+const pastedFiles = new Map<string, string>()
+const tries = new Map<string, number>()
+let extracting: Promise<void> | undefined
+
+async function extractPasted(): Promise<void> {
+  const msgs = await io.messages(200)
+  const found: Record<string, string> = {}
+  for (const m of msgs) {
+    if (m.role !== 'user') continue
+    const text = m.content
+      .filter(b => b.type === 'text')
+      .map(b => String(b.text ?? ''))
+      .join('\n')
+    const tags = [...text.matchAll(/\[Image #(\d+)\]/g)].map(x => x[1] ?? '')
+    const images = m.content.filter(b => b.type === 'image')
+    const msgKey = hash(text.trim())
+    for (let i = 0; i < tags.length && i < images.length; i++) {
+      const tag = tags[i]!
+      const key = `${msgKey}#${tag}`
+      if (pastedFiles.has(key)) continue
+      const src = images[i]!.source as { type?: string; media_type?: string; data?: string } | undefined
+      if (src?.type !== 'base64' || !src.data) continue
+      const ext = (src.media_type ?? 'image/png').split('/')[1]?.replace('jpeg', 'jpg') ?? 'png'
+      const file = `${cacheDir}/paste-${hash(src.data.slice(0, 8192) + src.data.length)}.${ext}`
+      if (!(await io.fs.exists(file))) await io.fs.write(file, { base64: src.data })
+      pastedFiles.set(key, file)
+      found[key] = file
+    }
+  }
+  if (Object.keys(found).length > 0) {
+    await io.setPasted(Object.fromEntries(pastedFiles))
+    io.ui.invalidate()
+  }
+}
+
+// Gọi từ lúc vẽ: chạy nền, tối đa 3 lần cho mỗi khoá (tin nhắn có thể chưa vào lịch sử).
+// Khoá = hash(nội dung tin nhắn) + '#' + số nhãn, vì số `[Image #N]` có thể bị dùng lại.
+function wantPasted(tags: string[]) {
+  const missing = tags.filter(t => !pastedFiles.has(t) && (tries.get(t) ?? 0) < 3)
+  if (missing.length === 0 || extracting || !io) return
+  for (const t of missing) tries.set(t, (tries.get(t) ?? 0) + 1)
+  extracting = extractPasted()
+    .catch(() => undefined)
+    .finally(() => {
+      extracting = undefined
+      if (missing.some(t => !pastedFiles.has(t))) io.clock.after(1500, () => wantPasted(missing))
+    })
+}
+
+// ---------------------------------------------------------------- ảnh trong ô chat
+
+// Engine chỉ cho đọc bytes ảnh lúc gửi; trước đó ô chat chỉ có `[Image #N]`.
+// Khi nhãn mới xuất hiện: ảnh kéo thả lấy theo path vừa dán, ảnh copy/paste lấy
+// từ clipboard của macOS (osascript), lưu vào cache và vẽ ở dải trên prompt.
+let draft: DraftImage[] = []
+let syncing: Promise<void> = Promise.resolve()
+
+async function clipboardImage(): Promise<string | undefined> {
+  const out = `${cacheDir}/clip-${Date.now().toString(36)}.png`
+  const r = await io.process.run(
+    [
+      'osascript',
+      '-e', 'try',
+      '-e', 'set png to the clipboard as «class PNGf»',
+      '-e', `set f to open for access POSIX file "${out}" with write permission`,
+      '-e', 'set eof f to 0',
+      '-e', 'write png to f',
+      '-e', 'close access f',
+      '-e', 'return "ok"',
+      '-e', 'on error',
+      '-e', 'return "none"',
+      '-e', 'end try',
+    ],
+    { timeoutMs: 10_000 },
+  )
+  return r.stdout.trim() === 'ok' && (await io.fs.exists(out)) ? out : undefined
+}
+
+// Đoạn kéo thả: một hay nhiều path, có thể bọc nháy hoặc escape dấu cách
+// (`/Users/a/Screenshot\ 2026\ at\ 9.png`, `'/Users/a/My Pic.png'`).
+function dropPaths(inputText: string): string[] {
+  const out: string[] = []
+  const re = /'([^']+)'|"([^"]+)"|((?:\\.|[^\s\\])+)/g
+  for (const m of inputText.trim().matchAll(re)) {
+    const raw = m[1] ?? m[2] ?? (m[3] ?? '').replace(/\\(.)/g, '$1')
+    const p = raw.replace(/^file:\/\//, '')
+    if (p && (p.startsWith('/') || p.startsWith('~/'))) out.push(p)
+  }
+  return out
+}
+
+const looksLikePath = (t: string | undefined) => !!t && /(^|\s|['"])(~?\/)[^\s]/.test(t.trim())
+
+// Claude Code tự đổi ảnh kéo thả thành `[Image #N]` trước khi mod thấy path, nên
+// đọc drag pasteboard của macOS (giữ file của lần kéo gần nhất) và so changeCount
+// của nó với clipboard để biết ảnh vừa vào là kéo thả hay copy/paste.
+type Boards = { drag: string[]; clip: string[]; clipHasImage: boolean; dragCount: number; clipCount: number }
+let seen: { dragCount: number; clipCount: number } | undefined
+
+async function readBoards(): Promise<Boards | undefined> {
+  const js = [
+    'ObjC.import("AppKit")',
+    'const d = $.NSPasteboard.pasteboardWithName($.NSPasteboardNameDrag)',
+    'const c = $.NSPasteboard.generalPasteboard',
+    'const u = d.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), $())',
+    'const drag = []',
+    'for (let i = 0; u && i < u.count; i++) drag.push(u.objectAtIndex(i).path.js)',
+    // Clipboard chứa file (copy trong Finder, clipboard history): lấy path, vì xin
+    // PNG lúc đó chỉ ra icon của file.
+    'const cu = c.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), $())',
+    'const clip = []',
+    'for (let i = 0; cu && i < cu.count; i++) { const x = cu.objectAtIndex(i); if (x.isFileURL) clip.push(x.path.js) }',
+    'const t = c.types; const ts = []',
+    'for (let i = 0; t && i < t.count; i++) ts.push(t.objectAtIndex(i).js)',
+    'const clipHasImage = ts.some(x => /^public\\.(png|tiff|jpeg|heic)$|PNGf|TIFF/.test(x))',
+    'JSON.stringify({ drag, clip, clipHasImage, dragCount: d.changeCount, clipCount: c.changeCount })',
+  ].join('; ')
+  const r = await io.process.run(['osascript', '-l', 'JavaScript', '-e', js], { timeoutMs: 10_000 }).catch(() => undefined)
+  try {
+    return r ? (JSON.parse(r.stdout.trim()) as Boards) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// Ghi nhận trạng thái pasteboard hiện tại, để lần kéo/copy sau mới tính là mới.
+async function markBoards() {
+  const b = await readBoards()
+  if (b) seen = { dragCount: b.dragCount, clipCount: b.clipCount }
+}
+
+// Ảnh cho các nhãn vừa xuất hiện mà không kèm path: kéo thả hay clipboard.
+async function boardImages(count: number): Promise<(string | undefined)[]> {
+  const b = await readBoards()
+  const out: (string | undefined)[] = []
+  if (!b) return out
+  const isDrag = !seen || b.dragCount !== seen.dragCount
+  seen = { dragCount: b.dragCount, clipCount: b.clipCount }
+  // Cả hai đều đổi (copy rồi kéo trước khi dán): ưu tiên file kéo thả nếu là ảnh.
+  if (isDrag) {
+    const images: string[] = []
+    for (const p of b.drag) {
+      const r = await resolvePath(p)
+      if (r && kindOf(r) === 'image') images.push(r)
+    }
+    // Kéo nhiều file một lúc: các nhãn cuối ứng với các file theo thứ tự.
+    const tail = images.slice(-count)
+    for (let i = 0; i < count; i++) out.push(tail[i])
+    if (out.some(Boolean)) return out
+  }
+  const files: string[] = []
+  for (const p of b.clip) {
+    const r = await resolvePath(p)
+    if (r && kindOf(r) === 'image') files.push(r)
+  }
+  if (files.length > 0) {
+    const tail = files.slice(-count)
+    for (let i = 0; i < count; i++) out.push(tail[i] ?? tail[0])
+    return out
+  }
+  // Clipboard có file nhưng không phải ảnh, hoặc không có dữ liệu ảnh: đừng vẽ icon.
+  if (b.clip.length > 0 || !b.clipHasImage) return out
+  const clip = await clipboardImage()
+  for (let i = 0; i < count; i++) out.push(clip)
+  return out
+}
+
+async function droppedImage(inputText: string | undefined): Promise<string | undefined> {
+  if (!inputText) return undefined
+  const list = [...dropPaths(inputText), inputText.trim()]
+  for (const c of list) {
+    const p = await resolvePath(c)
+    if (p && kindOf(p) === 'image') return p
+  }
+  return undefined
+}
+
+
+const tagsOf = (text: string) => [...text.matchAll(/\[Image #(\d+)\]/g)].map(m => m[1] ?? '')
+
+// `before`: ô chat trước lần sửa (prompt.edit). Nhãn có trong bản sau mà không có
+// trong bản trước là ảnh vừa dán, kể cả khi trùng số với ảnh đã xoá.
+async function syncDraft(text: string, before: string | undefined, inputText?: string) {
+  const tags = tagsOf(text)
+  const old = before === undefined ? draft.map(d => d.tag) : tagsOf(before)
+  const fresh = new Set(tags.filter(t => !old.includes(t)))
+  const known = new Map(draft.map(d => [d.tag, d.file]))
+  const freshTags = tags.filter(t => fresh.has(t) || !known.has(t))
+  const dropped = await droppedImage(inputText)
+  const fromBoards = !dropped && !looksLikePath(inputText) && freshTags.length > 0 ? await boardImages(freshTags.length) : []
+  const next: DraftImage[] = []
+  for (const tag of tags) {
+    let file = fresh.has(tag) ? undefined : known.get(tag)
+    if (!file) {
+      const i = freshTags.indexOf(tag)
+      file = dropped ?? fromBoards[i]
+    }
+    if (file) next.push({ tag, file })
+  }
+  const same = next.length === draft.length && next.every((d, i) => d.tag === draft[i]?.tag && d.file === draft[i]?.file)
+  if (same) return
+  draft = next
+  for (const d of next) ensure(d.file)
+  await io.setDraft(next)
+}
+
+function queueDraft(text: string, before?: string, inputText?: string) {
+  if (!io || !cacheDir) return
+  if (draft.length === 0 && !text.includes('[Image #')) return
+  syncing = syncing.then(() => syncDraft(text, before, inputText)).catch(() => undefined)
+}
+
 // ---------------------------------------------------------------- vẽ
 
 type Els = EngineElements['terminal']
 
-function size(info: Info, maxCols: number): { columns: number; rows: number } {
+function size(info: Info, maxCols: number, isThumb = false): { columns: number; rows: number } {
+  if (isThumb) {
+    const ratio = info.h / Math.max(1, info.w)
+    let columns = Math.min(maxCols, 24)
+    let rows = Math.round(columns * ratio * 0.5)
+    if (rows > 8) {
+      rows = 8
+      columns = Math.max(4, Math.round((rows * 2) / ratio))
+    }
+    return { columns, rows: Math.max(2, rows) }
+  }
   if (info.kind === 'audio') {
     const columns = Math.max(10, Math.min(maxCols, 72))
     return { columns, rows: 3 }
@@ -485,8 +717,8 @@ function Bar(props: { els: Els; columns: number; playing?: Player; total: number
   )
 }
 
-function Preview(props: { els: Els; path: string; requestId: string; index: number; maxCols: number }) {
-  const { els, path, requestId, index, maxCols } = props
+function Preview(props: { els: Els; path: string; requestId: string; index: number; maxCols: number; label?: string }) {
+  const { els, path, requestId, index, maxCols, label: thumbLabel } = props
   const { Box, Text, Button, Image } = els
   const info = infos.get(path)
   const icon = { image: '🖼', anim: '🎞', video: '🎬', audio: '🎵' }[kindOf(path) ?? 'image']
@@ -505,6 +737,15 @@ function Preview(props: { els: Els; path: string; requestId: string; index: numb
     )
   }
   const key = `mp-${index}-${hash(path)}`
+  if (thumbLabel !== undefined && info.png) {
+    const t = size(info, maxCols, true)
+    return (
+      <Box flexDirection="column" marginTop={1}>
+        <Image key={key} source={{ file: info.png, format: 'png' }} columns={t.columns} rows={t.rows} alt={`🖼 ${thumbLabel}`} />
+        <Text dimColor>🖼 {thumbLabel}</Text>
+      </Box>
+    )
+  }
   const { columns, rows } = size(info, maxCols)
   const playing = player && player.path === path && player.requestId === requestId ? player : undefined
   const canPlay = info.kind !== 'image'
@@ -534,15 +775,27 @@ function Preview(props: { els: Els; path: string; requestId: string; index: numb
   )
 }
 
-function withMedia(els: Els, e: { requestId: string; viewport?: { columns: number } }, paths: string[], row: RenderElement): RenderElement {
-  if (!io || paths.length === 0) return row
+function withMedia(
+  els: Els,
+  e: { requestId: string; viewport?: { columns: number } },
+  paths: string[],
+  row: RenderElement,
+  thumbs: { path: string; label: string }[] = [],
+): RenderElement {
+  if (!io || paths.length + thumbs.length === 0) return row
   const { Box } = els
   for (const p of paths) ensure(p)
+  for (const t of thumbs) ensure(t.path)
   const maxCols = Math.max(10, (e.viewport?.columns ?? 80) - 6)
   return (
     <Box flexDirection="column">
       {row}
       <Box flexDirection="column" marginLeft={2}>
+        {thumbs.length > 0 ? (
+          <Box flexDirection="row" gap={2}>
+            {thumbs.map((t, i) => Preview({ els, path: t.path, requestId: e.requestId, index: 100 + i, maxCols, label: t.label }))}
+          </Box>
+        ) : null}
         {paths.map((p, i) => (
           Preview({ els, path: p, requestId: e.requestId, index: i, maxCols })
         ))}
@@ -566,8 +819,6 @@ function toolText(tool: string, input: unknown, output: unknown): string {
 
 // ---------------------------------------------------------------- đăng ký
 
-let pendingPlay: string | undefined
-
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -576,7 +827,11 @@ export const register: Register = on => {
       fs: {
         stat: (path, options) => $.fs.stat(path, options),
         exists: path => $.fs.exists(path),
+        write: (path, data) => $.fs.write(path, data),
       },
+      messages: last => $.session.messages({ as: 'api', last }),
+      setPasted: value => $.state.set(PASTED, value),
+      setDraft: value => $.state.set(DRAFT, value),
       process: {
         run: (argv, init) => $.process.run(argv, init),
         spawn: request => $.process.spawn(request),
@@ -599,11 +854,45 @@ export const register: Register = on => {
     home = h?.stdout.trim() ?? ''
     cacheDir = `${env.CLAUDE_PLUGIN_DATA ?? `${home}/.cache/claude-media-preview`}/cache`
     await run(['mkdir', '-p', cacheDir]).catch(() => undefined)
-    await $.command.register({
-      name: 'media',
-      description: 'Xem ảnh/video/audio trong transcript: /media <path> | play <path> | stop | on | off',
-    })
+    void markBoards()
     return started
+  })
+
+  // Ô chat thay đổi (gõ, dán, kéo thả, gửi, xoá): cập nhật ảnh của bản nháp.
+  on('prompt.edit', async ($, e, next) => {
+    const box = await next(e)
+    queueDraft(box.text, e.text, e.inputText)
+    return box
+  })
+  on('prompt.change', async ($, e, next) => {
+    const box = await next(e)
+    queueDraft(e.text)
+    return box
+  })
+
+  // Dải phía trên ô chat: thumbnail các ảnh đang chờ gửi.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    const { value: images } = await $.state.get(DRAFT)
+    if (e.surface !== 'terminal' || e.props.hasSurvey || !images || images.length === 0) return next(e)
+    const { Box, Text, Image } = $.ui.resolve(e)
+    const rows = Math.max(2, Math.min(6, e.props.maxRows - 1))
+    return (
+      <Box flexDirection="row" gap={2}>
+        {images.slice(0, 6).map((d, i) => {
+          const info = infos.get(d.file)
+          const src = info?.png ?? (extOf(d.file) === 'png' ? d.file : undefined)
+          if (!src) return <Text dimColor>🖼 Image #{d.tag} …</Text>
+          const ratio = info ? info.h / Math.max(1, info.w) : 0.75
+          const columns = Math.max(4, Math.min(24, Math.round((rows * 2) / ratio)))
+          return (
+            <Box flexDirection="column">
+              <Image key={`draft-${i}-${hash(d.file)}`} source={{ file: src, format: 'png' }} columns={columns} rows={rows} alt={`🖼 Image #${d.tag}`} />
+              <Text dimColor>🖼 Image #{d.tag}</Text>
+            </Box>
+          )
+        })}
+      </Box>
+    )
   })
 
   // Câu trả lời của Claude nhắc tới file media.
@@ -620,7 +909,20 @@ export const register: Register = on => {
     if (e.props.origin.kind === 'task-notification') return row
     const paths = await findMedia(e.props.text.replace(/\\ /g, ' '))
     if (player?.requestId === e.requestId) await $.state.get(PROGRESS)
-    return e.surface === 'terminal' ? withMedia($.ui.resolve(e), e, paths, row) : row
+    const thumbs: { path: string; label: string }[] = []
+    const tags = [...e.props.text.matchAll(/\[Image #(\d+)\]/g)].map(m => m[1] ?? '')
+    if (tags.length > 0) {
+      const { value: pasted } = await $.state.get(PASTED)
+      // Sau reload: nạp lại map từ $.state.
+      for (const [k, v] of Object.entries(pasted ?? {})) if (!pastedFiles.has(k)) pastedFiles.set(k, v)
+      const msgKey = hash(e.props.text.trim())
+      wantPasted(tags.map(t => `${msgKey}#${t}`))
+      for (const tag of tags) {
+        const file = pastedFiles.get(`${msgKey}#${tag}`)
+        if (file && !paths.includes(file)) thumbs.push({ path: file, label: `Image #${tag}` })
+      }
+    }
+    return e.surface === 'terminal' ? withMedia($.ui.resolve(e), e, paths, row, thumbs) : row
   })
 
   // Tool call đọc / ghi / tạo file media (Read, Write, Bash ffmpeg, screenshot…).
@@ -630,48 +932,5 @@ export const register: Register = on => {
     const paths = await findMedia(toolText(e.props.tool, e.props.input, e.props.output))
     if (player?.requestId === e.requestId) await $.state.get(PROGRESS)
     return e.surface === 'terminal' ? withMedia($.ui.resolve(e), e, paths, row) : row
-  })
-
-  // /media ... : output vẽ preview ngay dưới lệnh.
-  on('command.run', { command: 'media' }, async ($, e) => {
-    const args = e.args.trim()
-    if (args === 'off') {
-      enabled = false
-      $.ui.invalidate('ui.render')
-      return { text: 'media-preview: đã tắt preview.' }
-    }
-    if (args === 'on' || args === '') {
-      enabled = true
-      $.ui.invalidate('ui.render')
-      return { text: 'media-preview: đang bật. Dùng `/media <path>` để xem, `/media play <path>`, `/media stop`.' }
-    }
-    if (args === 'stop') {
-      stopPlayer()
-      return { text: 'media-preview: đã dừng.' }
-    }
-    const m = /^play\s+(.+)$/.exec(args)
-    const raw = (m?.[1] ?? args).replace(/^['"`]|['"`]$/g, '').replace(/\\ /g, ' ')
-    const path = await resolvePath(raw)
-    if (!path || !kindOf(path)) return { text: `media-preview: không tìm thấy file media \`${raw}\`.` }
-    if (m) {
-      // Phát khi preview đã vẽ ở output của lệnh (để có chỗ cho frame và thanh tiến độ).
-      ensure(path)
-      await pending.get(path)
-      pendingPlay = path
-    }
-    return { text: `\`${path}\``, context: ['Người dùng đang xem file media này qua plugin media-preview.'] }
-  })
-
-  on('ui.render', { component: 'CommandOutput', props: { command: 'media' } }, async ($, e, next) => {
-    const row = await next(e)
-    const paths = await findMedia(e.props.text)
-    if (player?.requestId === e.requestId) await $.state.get(PROGRESS)
-    const out = e.surface === 'terminal' ? withMedia($.ui.resolve(e), e, paths, row) : row
-    const p = pendingPlay
-    if (p && paths[0] === p && infos.has(p)) {
-      pendingPlay = undefined
-      $.clock.after(300, () => play(p, e.requestId, `mp-0-${hash(p)}`))
-    }
-    return out
   })
 }
