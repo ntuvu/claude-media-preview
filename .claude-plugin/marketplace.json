@@ -1,0 +1,13 @@
+{
+  "name": "claude-media-preview",
+  "description": "Hiển thị ảnh, video, audio ngay trong Claude Code CLI",
+  "owner": {
+    "name": "ntuvu"
+  },
+  "plugins": [
+    {
+      "name": "media-preview",
+      "source": "./"
+    }
+  ]
+}
