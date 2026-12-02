@@ -1,6 +1,6 @@
 {
   "name": "media-preview",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Hiển thị ảnh, video (phát inline) và audio (waveform + phát) ngay trong transcript Claude Code thay vì chỉ file path",
   "types": "./types/index.d.ts",
   "author": {

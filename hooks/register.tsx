@@ -457,6 +457,16 @@ const pastedFiles = new Map<string, string>()
 const tries = new Map<string, number>()
 let extracting: Promise<void> | undefined
 
+// Khoá nội dung tin nhắn: bỏ các dòng `[Image: source: …]` engine thêm cho model
+// (dòng hiển thị không có) và gộp khoảng trắng, để hai phía tính ra cùng một khoá.
+const msgKeyOf = (text: string) =>
+  hash(
+    text
+      .replace(/\[Image: source: [^\]]*\]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+  )
+
 async function extractPasted(): Promise<void> {
   const msgs = await io.messages(200)
   const found: Record<string, string> = {}
@@ -468,17 +478,22 @@ async function extractPasted(): Promise<void> {
       .join('\n')
     const tags = [...text.matchAll(/\[Image #(\d+)\]/g)].map(x => x[1] ?? '')
     const images = m.content.filter(b => b.type === 'image')
-    const msgKey = hash(text.trim())
+    const msgKey = msgKeyOf(text)
     for (let i = 0; i < tags.length && i < images.length; i++) {
       const tag = tags[i]!
       const key = `${msgKey}#${tag}`
-      if (pastedFiles.has(key)) continue
+      if (pastedFiles.has(key)) {
+        pastedFiles.set(`#${tag}`, pastedFiles.get(key)!)
+        continue
+      }
       const src = images[i]!.source as { type?: string; media_type?: string; data?: string } | undefined
       if (src?.type !== 'base64' || !src.data) continue
       const ext = (src.media_type ?? 'image/png').split('/')[1]?.replace('jpeg', 'jpg') ?? 'png'
       const file = `${cacheDir}/paste-${hash(src.data.slice(0, 8192) + src.data.length)}.${ext}`
       if (!(await io.fs.exists(file))) await io.fs.write(file, { base64: src.data })
       pastedFiles.set(key, file)
+      // Dự phòng theo số nhãn (tin nhắn mới nhất thắng) khi khoá nội dung không khớp.
+      pastedFiles.set(`#${tag}`, file)
       found[key] = file
     }
   }
@@ -498,6 +513,8 @@ function wantPasted(tags: string[]) {
     .catch(() => undefined)
     .finally(() => {
       extracting = undefined
+      // Vẽ lại để row dùng được ảnh dự phòng theo số nhãn nếu khoá nội dung không khớp.
+      io.ui.invalidate()
       if (missing.some(t => !pastedFiles.has(t))) io.clock.after(1500, () => wantPasted(missing))
     })
 }
@@ -915,10 +932,11 @@ export const register: Register = on => {
       const { value: pasted } = await $.state.get(PASTED)
       // Sau reload: nạp lại map từ $.state.
       for (const [k, v] of Object.entries(pasted ?? {})) if (!pastedFiles.has(k)) pastedFiles.set(k, v)
-      const msgKey = hash(e.props.text.trim())
+      const msgKey = msgKeyOf(e.props.text)
       wantPasted(tags.map(t => `${msgKey}#${t}`))
       for (const tag of tags) {
-        const file = pastedFiles.get(`${msgKey}#${tag}`)
+        const key = `${msgKey}#${tag}`
+        const file = pastedFiles.get(key) ?? ((tries.get(key) ?? 0) >= 1 && !extracting ? pastedFiles.get(`#${tag}`) : undefined)
         if (file && !paths.includes(file)) thumbs.push({ path: file, label: `Image #${tag}` })
       }
     }
