@@ -149,7 +149,8 @@ function resolvePath(p: string): Promise<string | undefined> {
 }
 
 async function findMedia(text: string): Promise<string[]> {
-  if (!text) return []
+  // Row có thể được vẽ trước khi session.start dựng xong io / cacheDir.
+  if (!text || !cacheDir) return []
   const list = candidates(text).slice(0, 12)
   const found = await Promise.all(list.map(p => resolvePath(p)))
   const uniq: string[] = []
@@ -872,6 +873,8 @@ export const register: Register = on => {
     cacheDir = `${env.CLAUDE_PLUGIN_DATA ?? `${home}/.cache/claude-media-preview`}/cache`
     await run(['mkdir', '-p', cacheDir]).catch(() => undefined)
     void markBoards()
+    // Vẽ lại các row đã hiện trước lúc này (resume session).
+    $.ui.invalidate('ui.render')
     return started
   })
 
@@ -928,7 +931,7 @@ export const register: Register = on => {
     if (player?.requestId === e.requestId) await $.state.get(PROGRESS)
     const thumbs: { path: string; label: string }[] = []
     const tags = [...e.props.text.matchAll(/\[Image #(\d+)\]/g)].map(m => m[1] ?? '')
-    if (tags.length > 0) {
+    if (tags.length > 0 && cacheDir) {
       const { value: pasted } = await $.state.get(PASTED)
       // Sau reload: nạp lại map từ $.state.
       for (const [k, v] of Object.entries(pasted ?? {})) if (!pastedFiles.has(k)) pastedFiles.set(k, v)
